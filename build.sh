@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 app="build/WhatsApp CLI (unofficial).app"
 rm -rf build && mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+touch build/.metadata_never_index  # keeps this copy out of Spotlight
 
 archs=("$(uname -m)")
 [ "${1:-}" = release ] && archs=(arm64 x86_64)
