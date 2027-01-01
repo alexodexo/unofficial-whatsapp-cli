@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Stands in for wacli. Chats are made up. Logs its arguments next to itself."""
+import json, os, sys
+from pathlib import Path
+a = sys.argv[1:]
+with open(Path(__file__).with_name("log"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+if a[:3] == ["--json", "send", "text"]:
+    print("" if os.environ.get("SEND_FAILS") else json.dumps(dict(success=True, data=dict(sent=True, id="1"), error=None))); sys.exit(0)
+if a[:3] == ["--json", "profile", "picture-info"]:
+    print(json.dumps(dict(success=False, data=None, error="get profile picture info: profile picture is not set")), file=sys.stderr); sys.exit(1)
+assert a[:2] == ["--read-only", "--json"], "everything else must stay read-only"
+CHATS = [("1@g.us", "Acme Website"), ("2@s.whatsapp.net", "Mom"), ("3@g.us", "Acme x Studio Nord"), ("4@s.whatsapp.net", "Lena Hoffmann"),
+         ("5@g.us", "Family"), ("6@s.whatsapp.net", "Tom Berger"), ("7@g.us", "Football Thursday"), ("8@s.whatsapp.net", "Dr. Weiss"),
+         ("9@g.us", "Nord Office"), ("10@s.whatsapp.net", "Sara Acme"), ("11@newsletter", "News"), ("12@s.whatsapp.net", "Landlord")]
+
+def message(chat, text, **extra):
+    return {**dict(ChatJID=chat, MsgID="x", SenderJID=chat, SenderName="", Timestamp="2026-12-20T10:00:00.123Z", FromMe=False, Text=text,
+                   DisplayText=text, MediaType="", MediaCaption="", Revoked=False, DeletedForMe=False), **extra}
+
+def option(name):
+    return a[a.index(name) + 1]
+
+if "BROKEN" in a:
+    print(json.dumps(dict(success=False, data=None, error="Mom"))); sys.exit(1)
+if a[2:4] == ["sync", "health"]:
+    busy = Path(__file__).with_name("busy")  # present: refuse once, like wacli when another check is running
+    if busy.exists(): busy.unlink(); sys.exit("transport health probe already in progress")
+    sys.exit(1 if os.environ.get("NO_SYNC") else 0)
+elif a[2:4] == ["chats", "list"]:
+    data = [dict(jid=j, name=n, last_message_ts=f"2026-12-{28 - i:02}T10:00:00Z") for i, (j, n) in enumerate(CHATS)]
+elif a[2:4] == ["media", "download"]:
+    if os.environ.get("EXPIRED"): sys.exit(1)
+    Path(option("--output")).write_text("sound"); data = {}
+elif a[2:4] == ["messages", "show"]:
+    i = option("--id")
+    data = message("2@s.whatsapp.net" if i == "FOREIGN" else option("--chat"), "", MsgID=i, MediaType="audio", DisplayText="Sent audio",
+                   MimeType="audio/ogg; codecs=opus", Revoked=i == "GONE")
+else:
+    c = option("--chat")
+    data = dict(messages=[message(c, "hello\x1b[2J"), message("2@s.whatsapp.net", "PRIVATE"), message(c, "DELETED", Revoked=True)], page=dict(has_more=False))
+print(json.dumps(dict(success=True, data=data, error=None)))
