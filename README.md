@@ -69,9 +69,12 @@ wa read "Studio Nord" --limit 20
 wa search "invoice" --since 2027-01-01
 wa media "Studio Nord"            # newest image, voice message, video or file
 wa transcribe "Studio Nord"       # newest voice message or video as text
+wa transcribe --file memo.m4a     # any audio or video file on your Mac
+wa read "Studio Nord" --ids       # with message IDs, for replies and reactions
 
 # only in chats with write access
 wa send "Studio Nord" "On my way"
+wa send "Studio Nord" "Agreed" --reply-to MESSAGE_ID
 wa send "Studio Nord" "The draft" --file draft.pdf
 wa send "Studio Nord" --file voice.ogg
 wa send "Studio Nord" "Office" --location 52.52 13.405

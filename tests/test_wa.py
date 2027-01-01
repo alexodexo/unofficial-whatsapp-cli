@@ -64,6 +64,9 @@ class Reading(Base):
         self.assertEqual(code, 0, out); self.assertIn("Lena Hoffmann: hello", out); self.assertNotIn("WARNING", out)
         for x in ("PRIVATE", "DELETED", "\x1b"):
             self.assertNotIn(x, out)
+        self.assertNotIn("id=", out)
+        for command in (("read", "lena"), ("latest",), ("search", "hello")):
+            self.assertIn("[id=x] hello", self.wa(*command, "--ids")[1])
         self.env["NO_SYNC"] = "1"
         self.assertIn("WARNING", self.wa("read", "lena")[1])
 
@@ -214,16 +217,32 @@ class Sharing(Base):
 
     def test_transcribe(self):
         self.write(shared={LENA: "Lena"})
-        real, calls = subprocess.run, []
+        real, calls, status = subprocess.run, [], ["200"]
         def run(cmd, **k):
             if cmd[0] != "/usr/bin/curl":
                 return real(cmd, **{**k, "env": self.env})
             calls.append((cmd, k))
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"results": {"utterances": [{"start": 61.2, "speaker": 0, "transcript": "Hallo"}]}}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"results": {"utterances": [{"start": 61.2, "speaker": 0, "transcript": "Hallo"}]}}) + "\n" + status[0], "")
         out = io.StringIO()
         with mock.patch.object(self.m.subprocess, "run", run), mock.patch.dict(os.environ, {"DEEPGRAM_API_KEY": "KEY"}), contextlib.redirect_stdout(out):
-            self.m.cmd_transcribe(mock.Mock(chat="Lena", id=["AB1"], language=None))
-        self.assertIn("[01:01] Hallo", out.getvalue())
+            ask = lambda **k: self.m.cmd_transcribe(mock.Mock(**{**dict(chat=None, id=[], file=None, language=None, json=False), **k}))
+            ask(chat="Lena", id=["AB1"])
+            self.assertIn("[01:01] Hallo", out.getvalue())
+            memo, secret = self.home / "Memo.M4A", self.home / ".ssh/id"
+            secret.parent.mkdir()
+            for f in (memo, secret): f.write_bytes(b"x")
+            ask(file=[str(memo)], language="de")
+            self.assertIn("Memo.M4A\n    [01:01] Hallo", out.getvalue()); self.assertIn("language=de", calls[1][0][-1])
+            self.assertIn("audio/mp4", calls[1][1]["input"])
+            for source in (dict(file=[str(memo)]), dict(chat="Lena", id=["AB1"])):
+                raw = io.StringIO()
+                with contextlib.redirect_stdout(raw): ask(**source, json=True)
+                self.assertIn("utterances", json.loads(raw.getvalue())["results"])
+            for bad in (dict(), dict(chat="Lena", file=[str(memo)]), dict(file=[str(memo), str(secret)]), dict(file=["/nope"]), dict(chat="Mom")):
+                with self.assertRaises(SystemExit): ask(**bad)
+            self.assertEqual(len(calls), 4, "nothing may be uploaded after a refusal")
+            status[0] = "401"
+            with self.assertRaisesRegex(SystemExit, "key"): ask(file=[str(memo)])
         self.assertNotIn("KEY", " ".join(calls[0][0])); self.assertIn("Token KEY", calls[0][1]["input"])
         self.assertIn("https://api.eu.deepgram.com", calls[0][0][-1]); self.assertIn("mip_opt_out=true", calls[0][0][-1])
 
