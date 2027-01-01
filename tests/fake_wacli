@@ -5,7 +5,8 @@ from pathlib import Path
 a = sys.argv[1:]
 with open(Path(__file__).with_name("log"), "a") as f:
     f.write(json.dumps(a) + "\n")
-if a[:3] == ["--json", "send", "text"]:
+if a[:2] == ["--json", "send"]:
+    assert not any(x.endswith("=") for x in a), "wacli refuses empty values"
     print("" if os.environ.get("SEND_FAILS") else json.dumps(dict(success=True, data=dict(sent=True, id="1"), error=None))); sys.exit(0)
 if a[:3] == ["--json", "profile", "picture-info"]:
     print(json.dumps(dict(success=False, data=None, error="get profile picture info: profile picture is not set")), file=sys.stderr); sys.exit(1)

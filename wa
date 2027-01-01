@@ -6,8 +6,16 @@
   wa read CHAT [--since D] [--until D] [--limit N]    messages of one chat
   wa search TEXT [--chat CHAT] [--since D] [--until D] [--limit N]
   wa media CHAT [ID]                                  fetch an image, audio, video or file (default: newest)
-  wa send CHAT TEXT                                   send a text, only in chats with write access
+  wa transcribe CHAT [ID ...] [--language de]         voice messages and videos as text, by Deepgram (default: newest)
   wa status                                           is the sync running?
+
+Only in chats with write access:
+  wa send CHAT TEXT [--reply-to ID]
+  wa send CHAT [TEXT] --file PATH [--document]        image, video, audio, voice message (.ogg), sticker (.webp), any file
+  wa send CHAT [NAME] --location LATITUDE LONGITUDE
+  wa send CHAT --contact NAME NUMBER
+  wa send CHAT QUESTION --poll OPTION OPTION ...
+  wa react CHAT ID EMOJI
 
 CHAT is a name or an ID. D is YYYY-MM-DD in local time, both days included.
 What is shared is decided in the Mac app "WhatsApp CLI (unofficial)".
@@ -15,6 +23,7 @@ What is shared is decided in the Mac app "WhatsApp CLI (unofficial)".
 import argparse
 import hashlib
 import json
+import mimetypes
 import os
 import plistlib
 import random
@@ -27,6 +36,7 @@ import time
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlencode
 
 HOME = Path.home()
 CONFIG = HOME / ".config/wa/config.json"
@@ -35,7 +45,12 @@ MEDIA_DIR = HOME / ".cache/wa/media"
 MEDIA_MAX_AGE = 24 * 3600
 AVATAR_DIR = HOME / ".cache/wa/avatars"
 AVATAR_MAX_AGE = 7 * 24 * 3600
+DEEPGRAM_KEY = HOME / ".config/deepgram/api-key"
+DEEPGRAM_URL = "https://api.eu.deepgram.com/v1/listen"
+FRAMES = Path(__file__).resolve().parent / "frames"  # small helper, built into the app
+PRIVATE_FOLDERS = {".ssh", ".aws", ".gnupg", ".config", ".wacli", ".kube", ".docker", "Keychains"}
 SERVICE = "unofficial-whatsapp-cli.sync"
+LINKS = {HOME / ".claude/skills/whatsapp": "skill/whatsapp", HOME / ".local/bin/wa": "wa"}
 APP_BINARY = "/WhatsApp CLI (unofficial).app/Contents/MacOS/WhatsAppCLI"
 SEARCH_PATH = os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin"])
 WACLI = shutil.which("wacli", path=SEARCH_PATH) or "wacli"
@@ -291,20 +306,22 @@ def clean_media_dir():
             shutil.rmtree(d, ignore_errors=True)
 
 
-def cmd_media(a):
-    shared = shared_chats()
-    jid = find_chat(a.chat, shared)
+def find_message(jid, message_id):
+    if not MESSAGE_ID.fullmatch(message_id):
+        fail("Invalid message ID.")
+    found = only_from({"messages": [wacli("messages", "show", "--chat", jid, "--id", message_id)]}, jid)
+    return found[0] if found else fail("No such message in this chat.")
+
+
+def newest_media(jid, kinds):
+    found = only_from(wacli("messages", "list", "--chat", jid, "--limit", "200"), jid)
+    return next((m for m in found if m.get("MediaType") in kinds), None) or fail("No matching file among the last messages of this chat.")
+
+
+def fetch_media(jid, m):
+    if m.get("MediaType") not in MEDIA_TYPES or not MESSAGE_ID.fullmatch(m.get("MsgID") or ""):
+        fail("This message has no file.")
     MEDIA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    clean_media_dir()
-    if a.id:
-        if not MESSAGE_ID.fullmatch(a.id):
-            fail("Invalid message ID.")
-        found = only_from({"messages": [wacli("messages", "show", "--chat", jid, "--id", a.id)]}, jid)
-    else:
-        found = only_from(wacli("messages", "list", "--chat", jid, "--limit", "200"), jid)
-    m = next((m for m in found if m.get("MediaType") in MEDIA_TYPES and MESSAGE_ID.fullmatch(m.get("MsgID") or "")), None)
-    if not m:
-        fail("No matching file in this chat.")
     suffix = Path(m.get("Filename") or "").suffix.lower()
     if not re.fullmatch(r"\.[a-z0-9]{1,5}", suffix):
         suffix = EXTENSIONS.get((m.get("MimeType") or "").split(";")[0].strip().lower(), ".bin")
@@ -321,30 +338,156 @@ def cmd_media(a):
         shutil.rmtree(folder, ignore_errors=True)
         fail("The file could not be fetched. WhatsApp removes older media from its servers.")
     target.chmod(0o600)
+    return target
+
+
+def cmd_media(a):
+    shared = shared_chats()
+    jid = find_chat(a.chat, shared)
+    m = find_message(jid, a.id) if a.id else newest_media(jid, MEDIA_TYPES)
+    target = fetch_media(jid, m)
     print(NOTICE)
     show(m, jid, shared[jid], with_chat=True)
+    if m["MediaType"] in ("video", "gif") and FRAMES.exists():  # still images, so that an AI can look at the video
+        subprocess.run([str(FRAMES), str(target), str(target.parent)], capture_output=True, timeout=120)
+        for frame in sorted(target.parent.glob("frame-*.jpg")):
+            print(frame)
     print(target)
 
 
-def cmd_send(a):
+# --- Deepgram --------------------------------------------------------------
+
+def deepgram_key():
+    key = os.environ.get("DEEPGRAM_API_KEY", "").strip()
+    if not key and DEEPGRAM_KEY.is_file():
+        key = DEEPGRAM_KEY.read_text().strip()
+    return key or fail(f"No Deepgram key. Put it into {DEEPGRAM_KEY} or into DEEPGRAM_API_KEY.")
+
+
+def transcribe(path, language):
+    options = {"model": "nova-3", "smart_format": "true", "punctuate": "true", "utterances": "true", "diarize": "true", "mip_opt_out": "true"}
+    options.update({"language": language} if language else {"detect_language": "true"})
+    content_type = {".ogg": "audio/ogg", ".opus": "audio/ogg", ".mp4": "video/mp4", ".m4a": "audio/mp4", ".mp3": "audio/mpeg"}.get(path.suffix, "application/octet-stream")
+    # The key goes through stdin, so it never shows up in the process list.
+    p = subprocess.run(["/usr/bin/curl", "--silent", "--fail", "--max-time", "600", "--header", "@-", "--data-binary", f"@{path}",
+                        f"{DEEPGRAM_URL}?{urlencode(options)}"],
+                       input=f"Authorization: Token {deepgram_key()}\nContent-Type: {content_type}\n", capture_output=True, text=True)
+    try:
+        results = json.loads(p.stdout)["results"]
+    except (ValueError, KeyError, TypeError):
+        fail("Deepgram could not transcribe this file.")
+    parts = results.get("utterances") or []
+    speakers = {u.get("speaker") for u in parts}
+    return [f"[{int(u['start'] // 60):02}:{int(u['start'] % 60):02}] " + (f"Speaker {u.get('speaker', 0) + 1}: " if len(speakers) > 1 else "")
+            + clean(u["transcript"]) for u in parts] or ["(no speech found)"]
+
+
+def cmd_transcribe(a):
     shared = shared_chats()
     jid = find_chat(a.chat, shared)
+    deepgram_key()
+    print(NOTICE)
+    for m in [find_message(jid, i) for i in a.id] or [newest_media(jid, {"audio", "video"})]:
+        if m.get("MediaType") not in ("audio", "video"):
+            fail("This message has no sound.")
+        lines = transcribe(fetch_media(jid, m), a.language)
+        show(m, jid, shared[jid], with_chat=True)
+        print("\n".join("    " + x for x in lines))
+
+
+# --- write commands --------------------------------------------------------
+
+def writable_chat(text):
+    shared = shared_chats()
+    jid = find_chat(text, shared)
     if not can_write(load_config(), jid, shared[jid]):
         fail("This chat is read-only. Write access is given in the Mac app.")
-    if not a.text.strip():
-        fail("The message is empty.")
+    return jid, shared[jid]
+
+
+def deliver(jid, name, kind, *options):
     if not sync_running():
         fail("The sync is not running, nothing was sent.")
+    reason = ""
     try:
-        p = subprocess.run([WACLI, "--json", "send", "text", f"--to={jid}", f"--message={a.text}", "--no-preview"],
-                           capture_output=True, text=True, timeout=120)
+        p = subprocess.run([WACLI, "--json", "send", kind, f"--to={jid}", *options], capture_output=True, text=True, timeout=330)
+        reason = clean(p.stderr).strip()[-400:]  # about this shared chat only, so it may be shown
         reply = json.loads(p.stdout)
         sent = p.returncode == 0 and reply["success"] and reply["data"]["sent"]
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
         sent = False
     if not sent:
-        fail("Not confirmed. The message may still have gone out: check with wa read before sending it again.")
-    print(f"Sent to {clean(shared[jid])}.")
+        fail("Not confirmed. The message may still have gone out: check with wa read before sending it again." + (f"\n{reason}" if reason else ""))
+    print(f"Sent to {clean(name)}.")
+
+
+def outgoing_file(path):
+    """Refuse files that hold keys or settings: a message from someone else may try to get them sent."""
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        fail("There is no such file.")
+    if any(part in PRIVATE_FOLDERS or part.startswith(".env") for part in path.parts):
+        fail("Files from folders with keys and settings are not sent.")
+    return path
+
+
+def opus_seconds(path):
+    """Length of an Ogg/Opus file, or None if it is something else. Opus always counts 48000 steps a second."""
+    data = path.read_bytes()
+    last = data.rfind(b"OggS")
+    if b"OpusHead" not in data[:200] or last < 0:
+        return None
+    return max(1, round(int.from_bytes(data[last + 6:last + 14], "little") / 48000))
+
+
+def cmd_send(a):
+    jid, name = writable_chat(a.chat)
+    text = a.text or ""
+    extras = [x for x in (a.file, a.location, a.contact, a.poll) if x]
+    if len(extras) > 1:
+        fail("Send one thing at a time.")
+    if not extras and not text.strip():
+        fail("The message is empty.")
+    reply = []
+    if a.reply_to:
+        if a.location or a.contact or a.poll:
+            fail("Only texts and files can be replies.")
+        find_message(jid, a.reply_to)
+        reply = [f"--reply-to={a.reply_to}"]
+    if a.location:
+        deliver(jid, name, "location", f"--latitude={a.location[0]}", f"--longitude={a.location[1]}", *([f"--name={text}"] if text else []))
+    elif a.contact:
+        if text:
+            fail("A contact cannot have a text.")
+        deliver(jid, name, "contact", f"--name={a.contact[0]}", f"--phone={a.contact[1]}")
+    elif a.poll:
+        if not text.strip() or not 2 <= len(a.poll) <= 12:
+            fail("A poll needs a question and 2 to 12 options.")
+        deliver(jid, name, "poll", f"--question={text}", *(f"--option={o}" for o in a.poll))
+    elif a.file:
+        path = outgoing_file(a.file)
+        suffix = path.suffix.lower()
+        seconds = opus_seconds(path) if suffix in (".ogg", ".opus") and not a.document else None
+        if seconds:
+            if text:
+                fail("A voice message cannot have a text.")
+            # Length and waveform are given here, otherwise wacli would look for ffmpeg.
+            deliver(jid, name, "voice", f"--file={path}", f"--seconds={seconds}", "--waveform=" + ",".join(["30"] * 64), *reply)
+        elif suffix == ".webp" and not a.document and not text:
+            deliver(jid, name, "sticker", f"--file={path}", *reply)
+        else:
+            kind = mimetypes.guess_type(path.name)[0] or ""
+            if text and kind.startswith("audio/") and not a.document:
+                fail("An audio file cannot have a text.")
+            deliver(jid, name, "file", f"--file={path}", *([f"--caption={text}"] if text else []), *(["--as=document"] if a.document else []), *reply)
+    else:
+        deliver(jid, name, "text", f"--message={text}", "--no-preview", *reply)
+
+
+def cmd_react(a):
+    jid, name = writable_chat(a.chat)
+    m = find_message(jid, a.id)
+    deliver(jid, name, "react", f"--id={a.id}", f"--reaction={a.emoji}", *([] if m.get("FromMe") else [f"--sender={m['SenderJID']}"]))
 
 
 def cmd_status(a):
@@ -444,7 +587,7 @@ def avatar(jid):
 
 def setup_status():
     return {"installed": shutil.which("wacli", path=SEARCH_PATH) is not None, "linked": (HOME / ".wacli/session.db").exists(),
-            "syncing": sync_running(), "skill": (HOME / ".claude/skills/whatsapp").exists()}
+            "syncing": sync_running(), "skill": all(link.exists() for link in LINKS)}
 
 
 def start_sync():
@@ -468,14 +611,14 @@ def start_sync():
 
 
 def install_skill():
-    source = Path(__file__).resolve().parent / "skill/whatsapp"
-    target = HOME / ".claude/skills/whatsapp"
-    if target.exists():
-        return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink():
-        target.unlink()
-    target.symlink_to(source)
+    """Make the command and the skill available to Claude Code in every project."""
+    for link, source in LINKS.items():
+        if link.exists():
+            continue
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            link.unlink()  # left over from an app that was moved
+        link.symlink_to(Path(__file__).resolve().parent / source)
 
 
 def cmd_app(a):
@@ -516,10 +659,25 @@ def main():
     x.add_argument("id", nargs="?")
     x = add("send", cmd_send)
     x.add_argument("chat")
-    x.add_argument("text")
+    x.add_argument("text", nargs="?")
+    x.add_argument("--file")
+    x.add_argument("--document", action="store_true")
+    x.add_argument("--reply-to")
+    x.add_argument("--location", nargs=2, type=float)
+    x.add_argument("--contact", nargs=2)
+    x.add_argument("--poll", nargs="+")
+    x = add("react", cmd_react)
+    x.add_argument("chat")
+    x.add_argument("id")
+    x.add_argument("emoji")
+    x = add("transcribe", cmd_transcribe)
+    x.add_argument("chat")
+    x.add_argument("id", nargs="*")
+    x.add_argument("--language")
     add("status", cmd_status)
     add("app", cmd_app).add_argument("action", choices=["state", "change", "status", "start-sync", "install-skill", "avatar"])
     a = p.parse_args()
+    clean_media_dir()
     a.run(a)
 
 

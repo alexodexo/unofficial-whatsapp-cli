@@ -1,5 +1,5 @@
 """Tests against a fake wacli. Run: python3 tests/test_wa.py"""
-import importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest import mock
@@ -120,6 +120,22 @@ class Reading(Base):
         code, out = self.wa("send", "Lena", "--", "--to=2@s.whatsapp.net")
         self.assertEqual(code, 0, out)
         self.assertEqual(sent(), [["--json", "send", "text", f"--to={LENA}", "--message=--to=2@s.whatsapp.net", "--no-preview"]])
+        (self.home / "bin/log").unlink()
+        ogg, png, webp, secret = (self.home / n for n in ("a.ogg", "b.png", "c.webp", ".ssh/id"))
+        secret.parent.mkdir()
+        for f in (png, webp, secret): f.write_bytes(b"x")
+        ogg.write_bytes(b"OggS" + b"\0" * 24 + b"OpusHead" + b"OggS\0\0" + (48000 * 7).to_bytes(8, "little"))
+        for bad in (("--file", str(secret)), ("--file", "/nope"), ("hi", "--file", str(ogg)), ("Q?", "--poll", "one"), ("hi", "--reply-to", "FOREIGN"), ("--poll", "a", "b")):
+            self.assertNotEqual(self.wa("send", "Lena", *bad)[0], 0, bad)
+        self.assertEqual(sent(), [])
+        for good in (("Look", "--file", str(png)), ("--file", str(png), "--document"), ("--file", str(ogg)), ("--file", str(webp)), ("Yes", "--reply-to", "AB1"),
+                     ("Here", "--location", "51.5", "-0.1"), ("--location", "1", "2"), ("--contact", "Jane", "+15550100"), ("Lunch?", "--poll", "Pizza", "Sushi")):
+            code, out = self.wa("send", "Lena", *good)
+            self.assertEqual(code, 0, (good, out))
+        self.assertEqual(self.wa("react", "Lena", "AB1", "👍")[0], 0)
+        self.assertEqual([x[2] for x in sent()], ["file", "file", "voice", "sticker", "text", "location", "location", "contact", "poll", "react"])
+        self.assertTrue(all(x[3] == f"--to={LENA}" for x in sent()))
+        self.assertIn("--seconds=7", sent()[2]); self.assertIn("--longitude=-0.1", sent()[5]); self.assertIn(f"--sender={LENA}", sent()[9])
         self.env["SEND_FAILS"] = "1"
         code, out = self.wa("send", "Lena", "hi")
         self.assertNotEqual(code, 0); self.assertIn("may still have gone out", out)
@@ -195,6 +211,21 @@ class Sharing(Base):
         self.assertEqual(len(list(self.m.AVATAR_DIR.iterdir())), 2)
         with self.assertRaises(SystemExit):
             self.m.avatar("--preview@g.us x")
+
+    def test_transcribe(self):
+        self.write(shared={LENA: "Lena"})
+        real, calls = subprocess.run, []
+        def run(cmd, **k):
+            if cmd[0] != "/usr/bin/curl":
+                return real(cmd, **{**k, "env": self.env})
+            calls.append((cmd, k))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"results": {"utterances": [{"start": 61.2, "speaker": 0, "transcript": "Hallo"}]}}), "")
+        out = io.StringIO()
+        with mock.patch.object(self.m.subprocess, "run", run), mock.patch.dict(os.environ, {"DEEPGRAM_API_KEY": "KEY"}), contextlib.redirect_stdout(out):
+            self.m.cmd_transcribe(mock.Mock(chat="Lena", id=["AB1"], language=None))
+        self.assertIn("[01:01] Hallo", out.getvalue())
+        self.assertNotIn("KEY", " ".join(calls[0][0])); self.assertIn("Token KEY", calls[0][1]["input"])
+        self.assertIn("https://api.eu.deepgram.com", calls[0][0][-1]); self.assertIn("mip_opt_out=true", calls[0][0][-1])
 
     def test_word_matching(self):
         for name, hit in (("Dev ACME-Solution", True), ("acme_team", True), ("Team_ACME", True), ("ACME2", True), ("xacme", False), ("Mom", False)):

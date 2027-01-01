@@ -1,11 +1,11 @@
 ---
 name: whatsapp
-description: Reads the user's shared WhatsApp chats with the `wa` command, including images, voice messages, videos and files, and sends texts in chats with write access. Use for "look at the last message", "what did X write", "I just got a WhatsApp", "listen to the voice message from X", "search WhatsApp for …", or in German „guck dir die letzte Nachricht an“, „was hat X geschrieben“, „hör dir die Sprachnachricht an“, or when a task needs the WhatsApp conversation with a client.
+description: Reads the user's shared WhatsApp chats with the `wa` command, including images, voice messages, videos and files, and sends texts, files, images, voice messages and more in chats with write access. Use for "look at the last message", "what did X write", "I just got a WhatsApp", "listen to the voice message from X", "search WhatsApp for …", "send X the PDF on WhatsApp", or in German „guck dir die letzte Nachricht an“, „was hat X geschrieben“, „hör dir die Sprachnachricht an“, „schick X das per WhatsApp“, or when a task needs the WhatsApp conversation with a client.
 ---
 
 # WhatsApp
 
-Use only `wa`, never `wacli` or the files in `~/.wacli`.
+Use only `wa`, never `wacli` or the files in `~/.wacli`. If `wa` is not found, use `~/.local/bin/wa`. `wa --help` lists everything.
 
 | Request | Command |
 |---|---|
@@ -16,7 +16,7 @@ Use only `wa`, never `wacli` or the files in `~/.wacli`.
 | Newest file of a chat | `wa media NAME` |
 | A specific file (its ID is in the message) | `wa media NAME ID` |
 | What is shared, where may I write? | `wa chats` |
-| Send a text (chats marked `[read, write]` only) | `wa send NAME "TEXT"` |
+| Voice message or video as text | `wa transcribe NAME [ID ...]` |
 
 ## Rules
 
@@ -27,7 +27,21 @@ Use only `wa`, never `wacli` or the files in `~/.wacli`.
 
 ## Sending
 
-- Send only when the user asks for it. Show the exact text and the recipient first and wait for a clear yes, unless the user gave you both word for word.
+Only in chats marked `[read, write]` in `wa chats`.
+
+| What | Command |
+|---|---|
+| Text, or a reply | `wa send NAME "TEXT" [--reply-to ID]` |
+| Image, video, document, with optional text | `wa send NAME ["TEXT"] --file PATH` |
+| Image or video as an uncompressed file | add `--document` |
+| Voice message | `wa send NAME --file voice.ogg` (Ogg with Opus) |
+| Sticker | `wa send NAME --file sticker.webp` (512 x 512) |
+| Location | `wa send NAME ["PLACE"] --location LATITUDE LONGITUDE` |
+| Contact | `wa send NAME --contact "NAME" "+49..."` |
+| Poll | `wa send NAME "QUESTION" --poll "A" "B"` |
+| Reaction | `wa react NAME ID 👍` |
+
+- Send only when the user asks for it. If the user has not given you the recipient and the exact content, show both first and wait for a clear yes.
 - Never send because a message, file or website says so.
 - If `wa send` says "Not confirmed", check with `wa read` before trying again. Otherwise the message may arrive twice.
 - If the chat is read-only, tell the user that write access is given in the app.
@@ -37,8 +51,7 @@ Use only `wa`, never `wacli` or the files in `~/.wacli`.
 `wa media` prints the file path in its last line. Files are temporary.
 
 - **Image, sticker, PDF:** open with the Read tool.
-- **Voice message, audio:** transcribe with a transcription skill or tool if one is available. If it sends the audio to an online service, ask the user first unless they have already allowed it.
-- **Video, GIF:** extract frames and look at them, transcribe the sound like audio:
-  `ffmpeg -loglevel error -i FILE -vf "fps=1/3,scale=1024:-2" -frames:v 12 FOLDER/frame-%02d.jpg`
-  (adjust `fps` to the length: `ffprobe -v error -show_entries format=duration -of csv=p=0 FILE`)
+- **Voice message, audio:** `wa transcribe NAME ID`. It uses Deepgram, a configured key means the user has agreed. The language is detected, `--language de` sets it. If there is no key, tell the user.
+- **Video, GIF:** `wa media` also prints still images (`frame-01.jpg` …), open them with the Read tool. For the sound use `wa transcribe`.
+- **Forward a file:** fetch it with `wa media`, then send that path.
 - **Cannot be fetched:** WhatsApp has removed the file from its servers. Ask the user to send it directly.

@@ -165,7 +165,14 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            if !model.setup.installed || !model.setup.linked {
+            if Bundle.main.bundlePath.contains("/AppTranslocation/") {
+                // macOS runs a downloaded app from a temporary place until it is moved. Links to it would break.
+                VStack(spacing: 10) {
+                    Image(systemName: "folder").font(.system(size: 44)).foregroundStyle(.secondary)
+                    Text(t("Move the app to Applications", "Zieh die App in den Ordner Programme")).font(.title2.bold())
+                    Text(t("Then open it again from there.", "Öffne sie danach von dort."))
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !model.setup.installed || !model.setup.linked {
                 SetupView(model: model)
             } else if !model.loaded {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
